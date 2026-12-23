@@ -50,7 +50,8 @@ and only changes when `npm run dev`/`npm run build` restarts. An unchanged
 badge after a "reload" is the classic silently-running-old-code trap here.
 
 CI (`.github/workflows/ci.yml`) runs `check-types`, `test`, and `build` on every
-push/PR to `main`. The live e2e suite cannot run in CI (needs a real RemNote
+pushed branch and attaches the build as the `rem-vim-plugin` artifact. On `main`,
+a version without a `v<version>` tag is also published as a GitHub release. The live e2e suite cannot run in CI (needs a real RemNote
 instance) and is local-only. `webpack.config.js` builds every
 `src/widgets/**/*.tsx` **twice** — once as an ES module, once again as a
 `-sandbox` variant loaded via `index.html?widgetName=<name>` inside RemNote's

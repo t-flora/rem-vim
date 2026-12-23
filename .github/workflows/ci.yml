@@ -1,10 +1,15 @@
 name: CI
 
+# Every pushed branch is checked and gets a downloadable build, so nobody needs
+# a local toolchain to try a change. A new version reaching main is released.
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
@@ -27,6 +32,41 @@ jobs:
 
       - name: Production build
         run: npm run build
+
+      # The artifact IS the plugin zip: GitHub zips dist/'s contents.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rem-vim-plugin
+          path: dist/
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rem-vim-plugin
+          path: dist/
+
+      - name: Publish a release if this version has none
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -r .version package.json)
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "::notice::v$version is already released; bump the version to publish a new one."
+            exit 0
+          fi
+          (cd dist && zip -qr ../PluginZip.zip .)
+          # This version's CHANGELOG section, without its heading.
+          awk -v h="## [$version]" 'index($0, "## [") == 1 { on = (index($0, h) == 1); next } on' CHANGELOG.md > notes.md
+          gh release create "v$version" PluginZip.zip --target "$GITHUB_SHA" --title "v$version" --notes-file notes.md
 
 # Note: the live end-to-end suite (npm run e2e) drives a running RemNote
 # desktop app over CDP and cannot run in headless CI — it is a local-only

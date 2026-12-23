@@ -81,10 +81,11 @@ public documentation, so a release is more than a push:
 5. Tutorial lessons changed? `TUTORIAL_VERSION` bumped (the suite enforces it).
 6. `npm run check-types`, `npm test`, `npm run build` all green; live-check
    the build in RemNote (the debug readout shows `vim <version>@…`).
-7. Merge to `main`, push, wait for CI.
-8. `gh release create v<version> PluginZip.zip` with that version's CHANGELOG
-   section as the notes.
-9. Upload the same `PluginZip.zip` to the RemNote Plugin Store. RemNote
+7. Merge to `main`. CI re-runs the checks and, because the version is new,
+   publishes the GitHub release `v<version>` with `PluginZip.zip` and that
+   version's CHANGELOG section. Pushes that don't bump the version release
+   nothing.
+8. Upload the release's `PluginZip.zip` to the RemNote Plugin Store. RemNote
    reviews it before it goes live, so the store lags the GitHub release for
    a while — say so in the release notes.
 

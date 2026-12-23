@@ -44,9 +44,21 @@ See the [CHANGELOG](CHANGELOG.md) (0.3.x entries) for the details.
 
 ## Install
 
-rem-vim isn't in the RemNote plugin store; run it from source. Don't run it
-alongside the store's Vim Mode — both capture the same keys — so disable or
-uninstall that first.
+Don't run rem-vim alongside the store's Vim Mode — both capture the same keys —
+so disable or uninstall that first.
+
+### From a zip (no terminal)
+
+1. Download
+   [PluginZip.zip](https://github.com/t-flora/rem-vim/releases/latest/download/PluginZip.zip)
+   from the latest release. Don't unzip it.
+2. In RemNote, open **Settings → Plugins** and choose **Install from zip**. Not
+   every RemNote version has this button; without it, run from source as below.
+   (**Upload Plugin** is a different button: it submits a plugin to the store.)
+
+To update, install the new zip the same way.
+
+### From source
 
 ```bash
 git clone https://github.com/t-flora/rem-vim
