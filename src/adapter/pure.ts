@@ -360,31 +360,74 @@ export async function walkToRoot(
   return cur;
 }
 
+/** Moving the caret one screen row at a time and seeing where it landed. */
+export interface RowWalkIO {
+  /** Move the caret one screen row (a no-op at the document boundary). */
+  step(dir: -1 | 1): Promise<void>;
+  /** The focused bullet's id. */
+  rowId(): Promise<string | undefined>;
+  /** The caret's screen y, when RemNote reports it. */
+  caretTop?(): Promise<number | undefined>;
+}
+
+/**
+ * Consecutive steps that change neither the bullet nor the caret's screen
+ * position before `stepBullet` calls it the document boundary. More than one,
+ * because a view scrolling along inside a wrapped bullet looks the same.
+ */
+const STUCK_LIMIT = 4;
+
+/**
+ * Move the caret to the next BULLET in `dir`. moveCaretVertical moves by
+ * screen row, so a bullet that wraps over N rows takes up to N steps to leave;
+ * "same bullet as before" alone does not mean the document ended.
+ *
+ * Returns the new bullet's id, `from` when there is no further bullet, or
+ * undefined when no editor is focused. A bullet that takes one step — the
+ * common case — costs no extra round trips.
+ */
+export async function stepBullet(
+  io: RowWalkIO,
+  dir: -1 | 1,
+  from: string | undefined,
+  stuckLimit = STUCK_LIMIT
+): Promise<string | undefined> {
+  let top: number | undefined;
+  let stuck = 0;
+  for (let rows = 0; rows < 500; rows++) {
+    await io.step(dir);
+    const id = await io.rowId();
+    if (!id || id !== from) return id;
+    const now = await io.caretTop?.();
+    if (now !== undefined && top !== undefined && now !== top) stuck = 0;
+    else if (++stuck >= stuckLimit) return from;
+    top = now;
+  }
+  return from;
+}
+
 /**
  * Walk the live caret toward `targetId`, trying `firstDir` then the other
- * way, stopping the moment `currentId()` matches or a direction's steps stop
- * making progress (two consecutive reads agree — a document boundary, or the
- * post-`openRem` mount race described on `retryUntilTrue`). Every hop needs
- * an exact-match check here — unlike `walkToBoundary`, this can't batch steps
- * between checks without risking silently walking straight past the target.
+ * way, stopping the moment the target is focused or a direction runs out of
+ * bullets (the document boundary, or the post-`openRem` mount race described
+ * on `retryUntilTrue`). Every hop needs an exact-match check here — unlike
+ * `walkToBoundary`, this can't batch steps between checks without risking
+ * silently walking straight past the target.
  */
 export async function walkToTarget(
   targetId: string,
   firstDir: -1 | 1,
-  currentId: () => Promise<string | undefined>,
-  step: (dir: -1 | 1) => Promise<void>,
+  io: RowWalkIO,
   maxHopsPerDir = 60
 ): Promise<boolean> {
-  if ((await currentId()) === targetId) return true;
-  for (const dir of [firstDir, -firstDir] as const) {
-    let prevId: string | undefined;
+  let cur = await io.rowId();
+  if (cur === targetId) return true;
+  for (const dir of [firstDir, -firstDir] as (-1 | 1)[]) {
     for (let i = 0; i < maxHopsPerDir; i++) {
-      await step(dir as -1 | 1);
-      const id = await currentId();
-      if (!id) break;
+      const id = await stepBullet(io, dir, cur);
       if (id === targetId) return true;
-      if (id === prevId) break; // boundary: no progress this hop
-      prevId = id;
+      if (!id || id === cur) break;
+      cur = id;
     }
   }
   return false;
@@ -433,32 +476,35 @@ export interface ParagraphRow {
  * the document boundary when there is no such bullet.
  *
  * `step` must not move past a boundary (moveCaretVertical is a no-op
- * there). A wrapped bullet can take a few steps to leave, so the boundary is
- * only declared after `stuckLimit` consecutive steps with no row change.
+ * there). A wrapped bullet takes several steps to leave: see `stepBullet`,
+ * whose boundary rule this shares.
  */
 export async function walkParagraph(
   step: () => Promise<void>,
   read: () => Promise<ParagraphRow | undefined>,
   count: number,
-  opts: { stuckLimit?: number; maxHops?: number } = {}
+  opts: {
+    stuckLimit?: number;
+    maxHops?: number;
+    caretTop?: () => Promise<number | undefined>;
+  } = {}
 ): Promise<void> {
-  const { stuckLimit = 3, maxHops = 2000 } = opts;
+  const { stuckLimit = STUCK_LIMIT, maxHops = 2000, caretTop } = opts;
   let row = await read();
   if (!row) return;
   let hops = 0;
   for (let c = 0; c < count; c++) {
     let seenText = !row.empty;
-    let stuck = 0;
     for (;;) {
       if (hops++ >= maxHops) return;
-      await step();
-      const next = await read();
-      if (!next) return;
-      if (next.id === row.id) {
-        if (++stuck >= stuckLimit) return; // document boundary
-        continue;
-      }
-      stuck = 0;
+      let next: ParagraphRow | undefined;
+      await stepBullet(
+        { step, rowId: async () => (next = await read())?.id, caretTop },
+        1, // `step` is already directional
+        row.id,
+        stuckLimit
+      );
+      if (!next || next.id === row.id) return; // document boundary
       row = next;
       if (row.empty && seenText) break;
       if (!row.empty) seenText = true;
@@ -806,4 +852,53 @@ export function findSearchMatch(
     }
   }
   return { ok: true, match: toMatch(backward ?? hits[hits.length - 1]), wrapped: !backward };
+}
+
+/** Thrown (as a rejection) when an SDK call got no answer in time. */
+export class SdkTimeoutError extends Error {}
+
+/**
+ * Wrap a plugin SDK object so every namespace method (`plugin.editor.cut()`…)
+ * rejects after `ms` instead of staying pending forever. Keys are handled one
+ * at a time, so a single unanswered call would otherwise stop vim until the
+ * plugin is reloaded. Methods on returned Rem objects are not covered.
+ */
+export function withCallTimeouts<T extends object>(plugin: T, ms: number): T {
+  const guard = (name: string, p: PromiseLike<unknown>) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new SdkTimeoutError(`plugin.${name} did not answer in ${ms} ms`)),
+        ms
+      );
+      p.then(
+        (v) => (clearTimeout(timer), resolve(v)),
+        (e) => (clearTimeout(timer), reject(e))
+      );
+    });
+  const isObject = (v: unknown): v is object => typeof v === 'object' && v !== null;
+  // The proxies stand in front of empty objects, so `get` is free to return
+  // wrapped values whatever the real properties' descriptors say.
+  const wrapNamespace = (name: string, ns: object) =>
+    new Proxy({} as object, {
+      get: (_, prop) => {
+        const v = (ns as Record<PropertyKey, unknown>)[prop];
+        if (typeof v !== 'function') return v;
+        return (...args: unknown[]) => {
+          const out = v.apply(ns, args);
+          return isObject(out) && typeof (out as { then?: unknown }).then === 'function'
+            ? guard(`${name}.${String(prop)}`, out as PromiseLike<unknown>)
+            : out;
+        };
+      },
+    });
+  const namespaces = new Map<PropertyKey, { raw: object; wrapped: object }>();
+  return new Proxy({} as T, {
+    get: (_, prop) => {
+      const v = (plugin as Record<PropertyKey, unknown>)[prop];
+      if (!isObject(v)) return v;
+      let ns = namespaces.get(prop);
+      if (ns?.raw !== v) namespaces.set(prop, (ns = { raw: v, wrapped: wrapNamespace(String(prop), v) }));
+      return ns.wrapped;
+    },
+  });
 }

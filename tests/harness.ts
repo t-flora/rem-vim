@@ -108,8 +108,8 @@ export class Harness {
   private step(key: string) {
     if (this.state.mode === 'insert' && key !== 'Escape') {
       // A replayed key exists only as an engine symbol — the live adapter
-      // feeds it to handleKey, where handleInsert ignores everything but
-      // Escape; it never types. Only a real keystroke inserts text.
+      // feeds it to handleKey, where handleInsert ignores every replayed key
+      // but Escape; it never types. Only a real keystroke inserts text.
       if (this.replayDepth === 0) this.type(key === 'Enter' ? '\n' : key);
       return;
     }

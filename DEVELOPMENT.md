@@ -21,6 +21,41 @@ commit 122d18e).
 
 ## 0. Work log / current state
 
+### 2026-12-23 — v0.3.5: reliability pass — NOT live-verified
+
+User report: "it doesn't always work". Found by reading, each reproduced
+against the fake plugin first (`tests/adapter-reliability.test.ts`):
+
+- **Late `EditorTextEdited` for our own edits** landed after `processing` was
+  cleared and was treated as a leaked key, resetting `op`/`pending`. Now
+  `verifyLine()` (on the key queue) compares the line with the model: equal =
+  ours, ignore; different = a leak, adopt the text. A mismatch within
+  `EDIT_LAG_MS` of our own edit is put down to read lag and re-checked later.
+- **Wrapped bullets.** `moveCaretVertical` moves by SCREEN ROW, and the walks
+  took "same rem after a step" for the document boundary. All of them now go
+  through `stepBullet` (pure.ts), which uses `getCaretPosition` to see progress
+  inside a bullet and otherwise allows 4 fruitless steps.
+- **Focus change during insert mode**: `insertBase` carries the rem id, and
+  `rebaseInsert()` restarts it when focus moves.
+- **Keys captured before insert mode's release lands** are inserted by
+  `handleInsert` (never recorded into macros). If RemNote already typed a later
+  key natively, the two can come out swapped.
+- **Hung SDK calls**: `withCallTimeouts` rejects namespace calls after 5 s, and
+  `recover()` re-syncs steals and model. Methods on Rem objects
+  (`rem.setParent`…) are not covered.
+- `newBullet` retries its walk and never installs a model for a bullet the
+  caret didn't reach; the last two `positionAmongstSiblings` callers on
+  mutation paths (`removeRems`, `:sort`) use `positionById`.
+
+**Watch live:** `dd`/`o`/`Vj` around a 5+ row bullet, also one partly
+off-screen; `xdw` typed fast; `o` + fast typing; the pause at the end of a
+document (4 no-op steps instead of 1-2). Still open: a mouse click inside the
+current bullet desyncs the caret column (§0.5 known limitations).
+
+Verified with Bun's Vitest-compatible runner because the npm registry was
+unreachable: `npm test`, `npm run build` and a type-check against the real SDK
+still have to run.
+
 ### 2026-10-08 — v0.3.0: shifted keys are real (fork `shift-keys` branch)
 
 RemNote 1.28.32's `GlobalStealKeySingleton` runs stock `is-hotkey` (keyCode

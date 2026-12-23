@@ -7,6 +7,27 @@ fork's. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version numbers are
 the plugin manifest's.
 
+## [0.3.5] — 2026-12-23
+
+A reliability release: no new keys.
+
+### Fixed
+
+- **Commands typed quickly after an edit were sometimes dropped.** RemNote's
+  notice about the plugin's own edit could arrive late and cancel the operator
+  you had just started (`x` then `dw` did nothing).
+- **Bullets that wrap over several lines confused every command that moves
+  between bullets.** Next to one, `o` could type into the wrong bullet, `dd`
+  emptied the bullet instead of deleting it, `Vj` didn't extend, and `:N` and
+  `}` stopped short.
+- **Leaving insert mode in a different bullet** than you entered it (Enter,
+  arrow keys, a click) could leave the plugin working from the old bullet's
+  text, so the next command hit the wrong characters.
+- **The first letters typed right after `i`, `a`, `o`, `cw`…** are no longer
+  lost when you type faster than RemNote hands the keyboard back.
+- **Vim no longer stops responding for good** when RemNote fails to answer a
+  request: the command is abandoned after 5 seconds and the next key works.
+
 ## [0.3.4] — 2026-10-08
 
 0.3.2 and 0.3.3 were development builds.

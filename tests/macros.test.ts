@@ -8,6 +8,7 @@
  * the same platform limit dot-repeat lives with.
  */
 import { describe, expect, it } from 'vitest';
+import { handleKey, initialState } from '../src/engine/engine';
 import { Harness } from './harness';
 
 const h = (lines: string[] | string, row = 0, caret = 0) =>
@@ -165,5 +166,23 @@ describe('replay vs. recording interaction', () => {
     e.keys('gqz');
     expect(e.state.recording).toBeNull();
     expect(e.state.macros['a']).toBeUndefined();
+  });
+});
+
+describe('keys that arrive while insert mode is still being entered', () => {
+  // Straight through the engine: the Harness does its own insert-mode typing.
+  const recording = { ...initialState(), mode: 'insert' as const, recording: { reg: 'a', keys: ['i'] } };
+  const snap = { text: 'ab', caret: 1 };
+
+  it('are typed at the caret, but not recorded', () => {
+    const { state, actions } = handleKey(recording, 'H', snap);
+    expect(actions).toEqual([{ t: 'insertText', at: 1, text: 'H' }]);
+    expect(state.recording?.keys).toEqual(['i']);
+    expect(handleKey(state, 'Escape', snap).state.recording?.keys).toEqual(['i', 'Escape']);
+  });
+
+  it('type nothing when they come from a replay, or are not printable', () => {
+    expect(handleKey(recording, 'H', { ...snap, replaying: true }).actions).toEqual([]);
+    expect(handleKey(recording, 'Enter', snap).actions).toEqual([]);
   });
 });

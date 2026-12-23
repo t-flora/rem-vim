@@ -32,6 +32,7 @@ import {
   cyclePaneId,
   decideRedo,
   decideUndo,
+  diffCaret,
   findSearchMatch,
   flattenRich,
   isDescendantAmong,
@@ -40,9 +41,11 @@ import {
   reconcileInsertText,
   resolveInsertCaret,
   retryUntilTrue,
+  RowWalkIO,
   sanitizeInsert,
   SearchUnit,
   settleRead,
+  stepBullet,
   truncateLabel,
   walkParagraph,
   alignCaretRow,
@@ -52,6 +55,7 @@ import {
   walkToBoundary,
   walkToRoot,
   walkToTarget,
+  withCallTimeouts,
   wrapIndex,
 } from './pure';
 
@@ -212,8 +216,12 @@ export class VimAdapter {
   private dbgCount = 0;
   private dbgDone = 0;
   private dbgLast = '-';
-  /** Line text at the moment insert mode was entered (for caret diffing). */
-  private insertEntryText: string | null = null;
+  /**
+   * The line insert mode is editing and its text before the typing (for caret
+   * diffing). `text` is null when focus moved to another bullet mid-insert and
+   * its starting text is unknown.
+   */
+  private insertBase: { remId: string | undefined; text: string | null } | null = null;
   /**
    * Set by an `EditorTextEdited` event while insert mode is active — lets
    * `reconcileAfterInsert` skip its extra confirmatory read when we have
@@ -222,6 +230,10 @@ export class VimAdapter {
    * "the read is still lagging" on every single Escape.
    */
   private insertSawEdit = false;
+  /** Native edits reported in insert mode so far (see rebaseInsert). */
+  private insertEditCount = 0;
+  /** The current key is taking us out of insert mode. */
+  private leavingInsert = false;
   /**
    * Debug trace: last time the leak-resync guard (below) fired, so live
    * testing can confirm it actually engaged.
@@ -261,7 +273,12 @@ export class VimAdapter {
   /** The pattern from the last `space<pattern><CR>` submit, for `n`/`z` to repeat. */
   private lastSearchPattern: string | null = null;
 
-  constructor(private plugin: RNPlugin) {
+  private plugin: RNPlugin;
+
+  constructor(plugin: RNPlugin, opts: { callTimeoutMs?: number } = {}) {
+    // 5 s is far beyond any healthy call: this only turns "vim is dead until
+    // reloaded" into one failed key.
+    this.plugin = withCallTimeouts(plugin, opts.callTimeoutMs ?? 5000);
     // Dev/e2e introspection hook: lets the CDP harness call SDK methods
     // directly inside the sandbox (e.g. probing editor selection behavior).
     // Sandboxed iframe scope only — invisible to the host page.
@@ -301,7 +318,10 @@ export class VimAdapter {
     // The snapshot's remId check handles cross-rem focus; a same-rem click is
     // reconciled on the next re-sync.)
     this.listen(AppEvents.FocusedRemChange, undefined, () => {
-      if (!this.processing) this.invalidateModel();
+      if (!this.processing) {
+        this.invalidateModel();
+        if (this.state.mode === 'insert') void this.rebaseInsert();
+      }
       // Config-doc tracking: reload the keymap when focus leaves it.
       void this.trackConfigFocus();
       void this.reassertSteals();
@@ -316,26 +336,22 @@ export class VimAdapter {
     //  - insert mode: just remember an edit happened (reconcileAfterInsert
     //    below uses this to skip its own confirmatory read when nothing was
     //    typed, instead of blindly re-reading every time).
-    //  - any other mode: the local model and any in-flight pending command
-    //    (e.g. `r` waiting for its replacement char) are now stale — drop the
-    //    pending state and mark the model dirty so the next keystroke
-    //    resyncs instead of computing against a bullet the engine still
-    //    thinks is empty (the reported "can't move left/right after typing
-    //    capitals into an empty bullet" symptom).
+    //  - any other mode: it may be such a leak, or just the event for our own
+    //    edit arriving after we finished it. verifyLine() tells them apart by
+    //    comparing the line with the model.
     this.listen(AppEvents.EditorTextEdited, undefined, () => {
       switch (classifyStrayEdit(this.state.mode, this.processing)) {
         case 'ignore':
+          // Typing that ended just before Escape can be reported while we are
+          // still handling the Escape — too late for insertSawEdit.
+          if (this.leavingInsert) this.queueVerify();
           return;
         case 'markInsertEdit':
           this.insertSawEdit = true;
+          this.insertEditCount++;
           return;
         case 'resetPending':
-          this.dbgLeak = `resync@${this.dbgCount}`;
-          this.state = { ...this.state, pending: { p: 'none' }, op: null, opCount: '', count: '' };
-          this.invalidateModel(true);
-          // A stray edit outside insert mode is also the signature of LOST
-          // key steals (keys leaking into the document as text) — re-assert.
-          void this.reassertSteals();
+          this.queueVerify();
           return;
       }
     });
@@ -412,6 +428,8 @@ export class VimAdapter {
     this.enabled = false;
     if (this.healTimer !== undefined) clearInterval(this.healTimer);
     this.healTimer = undefined;
+    if (this.verifyTimer !== undefined) clearTimeout(this.verifyTimer);
+    this.verifyTimer = undefined;
     for (const off of this.unlisteners.splice(0)) off();
     const specs = [...this.stolenSpecs];
     this.stolenSpecs.clear();
@@ -461,7 +479,10 @@ export class VimAdapter {
   /** Serialize key handling: keys can arrive faster than the async API runs. */
   private enqueue(sym: string) {
     this.enqueueTask(() =>
-      this.handleSym(sym).catch((e) => console.error('[vim] error handling', sym, e))
+      this.handleSym(sym).catch((e) => {
+        console.error('[vim] error handling', sym, e);
+        return this.recover();
+      })
     );
   }
 
@@ -478,11 +499,28 @@ export class VimAdapter {
     );
   }
 
+  /**
+   * A key's handler threw partway. The engine already moved on, but the caret,
+   * the model or the stolen keys may not have: forget the half-typed command,
+   * re-read the line on the next key, and make the steals match the mode.
+   */
+  private async recover() {
+    this.state = { ...this.state, pending: { p: 'none' }, op: null, opCount: '', count: '' };
+    this.invalidateModel(true);
+    await this.applyMode(this.state.mode);
+  }
+
   private async handleSym(sym: string) {
-    if (!this.active) {
+    try {
+      await this.runSym(sym);
+    } finally {
       this.dbgDone++;
-      return;
     }
+    if (this.active) await this.render();
+  }
+
+  private async runSym(sym: string) {
+    if (!this.active) return;
     // Escape also dismisses the :help window (RemNote never sees the stolen
     // Escape, so we handle the close ourselves).
     if (sym === 'Escape' && this.helpWidgetId) {
@@ -492,8 +530,6 @@ export class VimAdapter {
     // candidates come from async searches the pure engine can't run).
     if (this.state.mode === 'command' && sym === 'Tab') {
       this.cycleCompletion();
-      this.dbgDone++;
-      await this.render();
       return;
     }
     // User mapping: replace the pressed key with its expansion. Decided here
@@ -506,8 +542,8 @@ export class VimAdapter {
       for (const s of (rhs ?? [sym]).slice(0, 32)) await this.applyKey(s);
     } finally {
       this.processing = false;
+      this.leavingInsert = false;
     }
-    this.dbgDone++;
     // Recompute wildmenu suggestions for the new command line (async; fire
     // and forget — render() runs again when they arrive).
     if (this.state.mode === 'command') {
@@ -516,7 +552,6 @@ export class VimAdapter {
       this.suggestions = [];
       this.suggestIdx = -1;
     }
-    await this.render();
   }
 
   /**
@@ -537,6 +572,7 @@ export class VimAdapter {
       // commands still compose correctly.
       await this.exec(a, snap);
       this.updateModel(a);
+      if (VimAdapter.EDITS_LINE.has(a.t)) this.lastOwnEdit = Date.now();
       // A genuinely new mutation supersedes any pending structuralOp record
       // — `u` right after this should target THIS change, not reach back
       // through an earlier paste/indent. pasteRem/indentSelection/
@@ -560,6 +596,76 @@ export class VimAdapter {
     'newBullet',
     'runEx',
   ]);
+
+  /** Actions after which RemNote may still send an edit event or serve the old
+   * text ('mode': leaving insert mode, right after native typing). */
+  private static readonly EDITS_LINE = new Set<Action['t']>([
+    ...VimAdapter.MUTATING_OTHER,
+    'copyText', // cut + reinsert
+    'pasteRem',
+    'undo',
+    'redo',
+    'mode',
+  ]);
+  private lastOwnEdit = 0;
+  /** How long after our own edit a differing read is put down to lag. */
+  private static readonly EDIT_LAG_MS = 400;
+  private verifyQueued = false;
+  private verifyTimer: ReturnType<typeof setTimeout> | undefined;
+
+  private queueVerify() {
+    if (this.verifyQueued) return;
+    this.verifyQueued = true;
+    // On the key queue, so it can't observe a half-executed key.
+    this.enqueueTask(() => this.verifyLine());
+  }
+
+  /**
+   * The line was edited while no key was being handled. If its text is what
+   * the model expects, that was our own edit's event arriving late: ignore it,
+   * or it would cancel whatever operator was typed since (`x` then `dw`).
+   * If not, a key leaked into the document: drop the pending command and adopt
+   * the real text, with the caret where the typing left it.
+   *
+   * Reads can lag too, so a mismatch soon after our own edit is re-checked
+   * later instead of holding up the keys waiting behind this.
+   */
+  private async verifyLine() {
+    this.verifyQueued = false;
+    const mode = this.state.mode;
+    if (!this.active || mode === 'insert' || mode === 'command') return;
+    const m = this.model;
+    if (!m) {
+      // Nothing to compare with, so it may be a leak: heal the steals too.
+      this.invalidateModel(true);
+      this.reassertSteals();
+      return;
+    }
+    const line = await this.readLine();
+    // Leading whitespace: the editor may keep what normalizeModel trimmed.
+    if (line != null && line.trimStart() === m.text.trimStart()) return;
+    if (Date.now() - this.lastOwnEdit < VimAdapter.EDIT_LAG_MS) {
+      if (this.verifyTimer !== undefined) clearTimeout(this.verifyTimer);
+      this.verifyTimer = setTimeout(() => {
+        this.verifyTimer = undefined;
+        this.queueVerify();
+      }, 150);
+      return;
+    }
+    this.dbgLeak = `resync@${this.dbgCount}`;
+    this.state = { ...this.state, pending: { p: 'none' }, op: null, opCount: '', count: '' };
+    const focusedId = (await this.plugin.focus.getFocusedRem())?._id;
+    if (line == null || focusedId !== m.remId) {
+      this.invalidateModel(true);
+    } else {
+      const caret = diffCaret(m.text, line, m.caret);
+      this.model = { remId: m.remId, text: line, caret };
+      this.lastCaret = caret;
+    }
+    // A stray edit outside insert mode is also the signature of LOST key
+    // steals (keys leaking into the document as text) — re-assert.
+    this.reassertSteals();
+  }
 
   /**
    * The line the engine reasons about.
@@ -810,6 +916,9 @@ export class VimAdapter {
         const ins = sanitizeInsert(a.text);
         await this.insertAt(a.at, ins);
         this.lastCaret = a.at + ins.length;
+        // A key typed before the insert-mode switch landed: part of the
+        // typing that leaving insert mode has to account for.
+        if (this.state.mode === 'insert' && this.insertBase) this.insertSawEdit = true;
         break;
       }
 
@@ -985,9 +1094,15 @@ export class VimAdapter {
         const created = await rem.createRem();
         if (!created) break;
         await created.setParent(parent ?? null, a.where === 'below' ? pos + 1 : pos);
-        await this.walkCaretTo(created._id, a.where === 'below' ? 1 : -1);
-        this.model = { remId: created._id, text: '', caret: 0 };
+        // Retried: the new row can take a moment to render, and until it does
+        // the walk passes right over where it will be.
+        const there = await retryUntilTrue(
+          () => this.walkCaretTo(created._id, a.where === 'below' ? 1 : -1),
+          { attempts: 3, delayMs: 40 }
+        );
         this.lastCaret = 0;
+        if (there) this.model = { remId: created._id, text: '', caret: 0 };
+        else this.invalidateModel(); // never claim a line the caret isn't in
         break;
       }
 
@@ -1066,13 +1181,12 @@ export class VimAdapter {
         if (!this.vTrail || this.vTrail.length === 0) break;
         for (let i = 0; i < Math.min(a.count, 300); i++) {
           const headBefore = this.vTrail[this.vTrail.length - 1];
-          await editor.moveCaretVertical(a.dir);
-          const f = await focus.getFocusedRem();
-          if (!f || f._id === headBefore) break; // document boundary
-          if (this.vTrail.length >= 2 && this.vTrail[this.vTrail.length - 2] === f._id) {
+          const id = await stepBullet(this.rowWalk, a.dir, headBefore);
+          if (!id || id === headBefore) break; // document boundary
+          if (this.vTrail.length >= 2 && this.vTrail[this.vTrail.length - 2] === id) {
             this.vTrail.pop(); // stepping back over the trail shrinks it
           } else {
-            this.vTrail.push(f._id);
+            this.vTrail.push(id);
           }
         }
         const units = await this.normalizedTrail();
@@ -1260,7 +1374,8 @@ export class VimAdapter {
             const f = await focus.getFocusedRem();
             return f ? { id: f._id, empty: flattenRich(f.text).trim() === '' } : undefined;
           },
-          a.count
+          a.count,
+          { caretTop: this.rowWalk.caretTop }
         );
         break;
       }
@@ -1412,9 +1527,13 @@ export class VimAdapter {
           // begins, then remember the line so we can recover the caret on exit.
           const m = this.model;
           if (m) await this.setCaretAbs(m.caret, m.text.length);
-          this.insertEntryText = m?.text ?? snap.text;
+          this.insertBase = {
+            remId: m?.remId ?? (await focus.getFocusedRem())?._id,
+            text: m?.text ?? snap.text,
+          };
           this.insertSawEdit = false;
-        } else if (this.insertEntryText != null) {
+        } else if (this.insertBase) {
+          this.leavingInsert = true;
           await this.reconcileAfterInsert();
         }
         const t1 = Date.now();
@@ -1470,16 +1589,23 @@ export class VimAdapter {
    * more, longer-spaced confirmation read.
    */
   private async reconcileAfterInsert() {
-    const pre = this.insertEntryText ?? '';
-    this.insertEntryText = null;
+    const base = this.insertBase;
+    this.insertBase = null;
+    if (!base) return;
+    // The caret may be in a different bullet than insert began in (Enter,
+    // arrow keys, a click). Everything known about the old line is then
+    // useless, and the "nothing was typed" shortcut would be wrong.
+    const remId = (await this.plugin.focus.getFocusedRem())?._id;
+    const moved = remId !== base.remId;
+    const pre = moved ? null : base.text;
     // If no EditorTextEdited event fired while insert mode was active, we
     // have independent proof nothing was typed — skip reading the editor at
     // all (no network/IPC round trip to confirm something already certain).
-    // This is a real bet on EditorTextEdited firing reliably for every native
-    // edit; if that ever turns out to be wrong, the fallback (used whenever
-    // an edit WAS seen) is completely unchanged from before this shortcut
-    // existed, so the exposure is bounded to this one branch.
-    const fresh = await reconcileInsertText(pre, this.insertSawEdit, () => this.readLine());
+    // An event that arrives later still is caught by verifyLine().
+    const fresh =
+      pre == null
+        ? await settleRead(() => this.readLine(), (a, b) => a === b)
+        : await reconcileInsertText(pre, this.insertSawEdit, () => this.readLine());
     if (fresh == null) {
       // No focused editor (focus lost mid-insert) — never install an empty
       // model over a line that still has text; re-read on the next key.
@@ -1488,10 +1614,36 @@ export class VimAdapter {
     }
     const doc = hostDocument();
     const domCaret = doc ? readDomCaret(doc) : null;
-    const caret = resolveInsertCaret(domCaret, pre, fresh, this.model?.caret ?? 0);
-    const remId = this.model?.remId;
+    // Typed into a line whose starting text is unknown: the end is the best
+    // guess (a bullet made with Enter is the usual way to get here).
+    const guess = pre == null && this.insertSawEdit ? fresh.length : (this.model?.caret ?? this.lastCaret);
+    const caret = resolveInsertCaret(domCaret, pre ?? fresh, fresh, guess);
     this.model = { remId, text: fresh, caret };
     this.lastCaret = caret;
+  }
+
+  /**
+   * Focus changed during insert mode. If it went to another bullet, restart
+   * the insert bookkeeping there, so leaving insert mode diffs against that
+   * bullet's text. (Focus events also arrive late for our own `o`: same
+   * bullet, nothing to do.)
+   */
+  private async rebaseInsert() {
+    const base = this.insertBase;
+    if (!base) return;
+    const editsBefore = this.insertEditCount;
+    try {
+      const remId = (await this.plugin.focus.getFocusedRem())?._id;
+      if (this.insertBase !== base || !remId || remId === base.remId) return;
+      const next: { remId: string; text: string | null } = { remId, text: null };
+      this.insertBase = next;
+      const text = await this.readLine();
+      // Typing already began: this read may include it, so it's no baseline.
+      this.insertSawEdit = this.insertEditCount !== editsBefore;
+      if (!this.insertSawEdit) next.text = text;
+    } catch (e) {
+      console.debug('[vim] could not follow focus in insert mode', e);
+    }
   }
 
   // ------------------------------------------------- Ex commands
@@ -1827,7 +1979,7 @@ export class VimAdapter {
       keyed.push({
         r,
         key: (await this.plugin.richText.toString((r.text ?? []) as RichTextInterface)) ?? '',
-        pos: (await r.positionAmongstSiblings()) ?? 0,
+        pos: await this.positionById(r),
       });
     }
     const minPos = Math.min(...keyed.map((k) => k.pos));
@@ -2467,12 +2619,11 @@ export class VimAdapter {
     );
     // Leg 2: hop down exactly target-1 more times, stopping early if the
     // document is shorter than target (boundary reached).
-    let prevId: string | undefined;
+    let cur = (await focus.getFocusedRem())?._id;
     for (let i = 0; i < target - 1; i++) {
-      await editor.moveCaretVertical(1);
-      const f = await focus.getFocusedRem();
-      if (!f || f._id === prevId) break;
-      prevId = f._id;
+      const id = await stepBullet(this.rowWalk, 1, cur);
+      if (!id || id === cur) break;
+      cur = id;
     }
   }
 
@@ -2780,16 +2931,13 @@ export class VimAdapter {
    * escape first, delete second.
    */
   private async walkCaretOut(removedIds: Set<string>): Promise<boolean> {
-    const { editor, focus } = this.plugin;
+    let cur = await this.rowWalk.rowId();
     for (const dir of [1, -1] as const) {
-      let prevId: string | null = null;
       for (let i = 0; i < 30; i++) {
-        await editor.moveCaretVertical(dir);
-        const f = await focus.getFocusedRem();
-        if (!f) break;
-        if (!(await this.inRemovedSubtree(f._id, removedIds))) return true;
-        if (f._id === prevId) break; // hit the document boundary
-        prevId = f._id;
+        const id = await stepBullet(this.rowWalk, dir, cur);
+        if (!id || id === cur) break; // focus lost / document boundary
+        cur = id;
+        if (!(await this.inRemovedSubtree(id, removedIds))) return true;
       }
     }
     return false;
@@ -2808,7 +2956,7 @@ export class VimAdapter {
   private async removeRems(rems: { _id: string; getParentRem: () => Promise<unknown>; positionAmongstSiblings: () => Promise<number | undefined>; remove: () => Promise<void>; setText?: (t: RichTextInterface) => Promise<void> }[]) {
     const first = rems[0];
     const parent = (await first.getParentRem()) as { _id: string } | undefined;
-    const pos = (await first.positionAmongstSiblings()) ?? 0;
+    const pos = await this.positionById(first as Parameters<VimAdapter['positionById']>[0]);
     this.lastCutSite = { parentId: parent?._id ?? null, pos };
     const removedIds = new Set(rems.map((r) => r._id));
     const escaped = await this.walkCaretOut(removedIds);
@@ -2855,14 +3003,16 @@ export class VimAdapter {
    * a bullet we just created/moved — selectRem would kill the caret instead.
    */
   private async walkCaretTo(targetId: string, firstDir: -1 | 1 = 1): Promise<boolean> {
-    const { editor, focus } = this.plugin;
-    return walkToTarget(
-      targetId,
-      firstDir,
-      async () => (await focus.getFocusedRem())?._id,
-      (dir) => editor.moveCaretVertical(dir)
-    );
+    return walkToTarget(targetId, firstDir, this.rowWalk);
   }
+
+  /** The live caret, for the bullet-walking helpers in pure.ts. */
+  private readonly rowWalk: RowWalkIO = {
+    step: (dir) => this.plugin.editor.moveCaretVertical(dir),
+    rowId: async () => (await this.plugin.focus.getFocusedRem())?._id,
+    // Only a hint: without it the walks fall back to counting steps.
+    caretTop: async () => (await this.caretRect().catch(() => undefined))?.top,
+  };
 
   /** Clear the visual-line trail and its CSS highlight. */
   private clearVTrail() {

@@ -93,6 +93,15 @@ export class FakeRem {
       p.childIds.splice(at, 0, this._id);
     }
   }
+  async remove() {
+    this.world.log('rem', 'remove', this._id);
+    await this.setParent(null);
+    this.world.rems.delete(this._id);
+    if (this.world.focusedRemId === this._id) this.world.focusedRemId = null;
+  }
+  get children(): string[] {
+    return this.childIds;
+  }
   async getParentRem(): Promise<FakeRem | undefined> {
     return this.parent ? this.world.rems.get(this.parent) : undefined;
   }
@@ -135,6 +144,11 @@ export class FakeWorld {
 
   /** What editor.getCaretPosition reports (undefined = RemNote gave nothing). */
   caretPosition: { top: number; bottom: number } | undefined = undefined;
+
+  /** Screen rows per bullet (default 1): moveCaretVertical moves by row. */
+  wrapRows = new Map<string, number>();
+  /** The row of the focused bullet the caret is on. */
+  caretRow = 0;
 
   // ---- flashcard queue (getNumRemainingCards is undefined while closed)
   queueRemaining: number | undefined = undefined;
@@ -242,7 +256,9 @@ export class FakeWorld {
         getSynced: async (k: string) => this.storage.get(k),
       }),
       editor: this.ns('editor', {
-        getCaretPosition: async () => this.caretPosition,
+        getCaretPosition: async () => this.caretPosition ?? this.wrappedCaretPosition(),
+        selectRem: async () => {},
+        copy: async () => 'rem',
         getFocusedEditorText: async () => (this.focusedRemId == null ? null : [this.text]),
         getSelection: async () =>
           this.sel
@@ -269,8 +285,16 @@ export class FakeWorld {
           const ids = (await doc.getDescendants()).map((r) => r._id);
           const idx = ids.indexOf(this.focusedRemId);
           if (idx < 0) return;
+          const row = this.caretRow + Math.sign(dir);
+          if (row >= 0 && row < this.rowsOf(this.focusedRemId)) {
+            this.caretRow = row;
+            return;
+          }
           const next = clamp(idx + Math.sign(dir), 0, ids.length - 1);
-          if (next !== idx) this.focusRow(ids[next]);
+          if (next !== idx) {
+            this.focusRow(ids[next]);
+            this.caretRow = dir > 0 ? 0 : this.rowsOf(ids[next]) - 1;
+          }
         },
         selectText: async ({ start, end }: { start: number; end: number }) => {
           const s = clamp(Math.min(start, end), 0, this.text.length);
@@ -325,12 +349,23 @@ export class FakeWorld {
     });
   }
 
+  private rowsOf(id: string): number {
+    return this.wrapRows.get(id) ?? 1;
+  }
+
+  /** Only documents with wrapped bullets report a rect (20 px per row). */
+  private wrappedCaretPosition() {
+    if (this.wrapRows.size === 0) return undefined;
+    return { top: this.caretRow * 20, bottom: this.caretRow * 20 + 20 };
+  }
+
   /** Move editor focus to `id`, syncing the single-line editor model. */
   focusRow(id: string) {
     this.focusedRemId = id;
     const rem = this.rems.get(id);
     this.text = rem ? rem.text.join('') : '';
     this.caret = clamp(this.caret, 0, this.text.length);
+    this.caretRow = 0;
     this.sel = null;
   }
 

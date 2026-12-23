@@ -24,6 +24,9 @@ import {
   walkToBoundary,
   walkToRoot,
   walkToTarget,
+  SdkTimeoutError,
+  stepBullet,
+  withCallTimeouts,
   wrapIndex,
 } from '../src/adapter/pure';
 
@@ -744,7 +747,7 @@ describe('walkToRoot (document-root fallback when no docId was recorded)', () =>
 describe('walkToTarget (exact-match caret walk, both directions)', () => {
   it('already on the target: no steps taken', async () => {
     const step = vi.fn();
-    const out = await walkToTarget('t', 1, async () => 't', step);
+    const out = await walkToTarget('t', 1, { rowId: async () => 't', step });
     expect(out).toBe(true);
     expect(step).not.toHaveBeenCalled();
   });
@@ -755,7 +758,7 @@ describe('walkToTarget (exact-match caret walk, both directions)', () => {
     const step = vi.fn(async () => {
       i++;
     });
-    const out = await walkToTarget('t', 1, async () => ids[i], step);
+    const out = await walkToTarget('t', 1, { rowId: async () => ids[i], step });
     expect(out).toBe(true);
     expect(step).toHaveBeenCalledTimes(3);
     expect(step).toHaveBeenCalledWith(1);
@@ -768,9 +771,9 @@ describe('walkToTarget (exact-match caret walk, both directions)', () => {
     let pos = 0;
     const idFor = (p: number) => (p >= 1 ? 'boundary' : p === 0 ? 'origin' : p === -1 ? 'x' : 't');
     const step = vi.fn(async (dir: -1 | 1) => {
-      pos += dir;
+      pos = Math.min(1, pos + dir); // stepping past the edge is a no-op
     });
-    const out = await walkToTarget('t', 1, async () => idFor(pos), step);
+    const out = await walkToTarget('t', 1, { rowId: async () => idFor(pos), step });
     expect(out).toBe(true);
     // the winning hop (and everything after the failed +1 attempt) is -1
     expect(step.mock.calls.at(-1)).toEqual([-1]);
@@ -779,7 +782,7 @@ describe('walkToTarget (exact-match caret walk, both directions)', () => {
 
   it('gives up after exhausting both directions without a match', async () => {
     const step = vi.fn();
-    const out = await walkToTarget('missing', 1, async () => 'stuck', step, 5);
+    const out = await walkToTarget('missing', 1, { rowId: async () => 'stuck', step }, 5);
     expect(out).toBe(false);
   });
 
@@ -789,10 +792,10 @@ describe('walkToTarget (exact-match caret walk, both directions)', () => {
     // what stranded the caret on the title after a cross-document Ctrl-O.
     const step = vi.fn(async () => {});
     const currentId = async () => 'title';
-    const out = await walkToTarget('child', 1, currentId, step);
+    const out = await walkToTarget('child', 1, { rowId: currentId, step });
     expect(out).toBe(false); // walkToTarget alone can't recover from this
-    // it gives up fast — 2 hops per direction, not the full 60-hop budget
-    expect(step).toHaveBeenCalledTimes(4);
+    // it gives up fast — 4 steps per direction, not the full 60-hop budget
+    expect(step).toHaveBeenCalledTimes(8);
   });
 
   it('regression, continued: retryUntilTrue recovers once the editor settles', async () => {
@@ -802,13 +805,16 @@ describe('walkToTarget (exact-match caret walk, both directions)', () => {
       attempt++;
       if (attempt < mountedAtAttempt) {
         // still mounting: every currentId() call returns the title
-        return walkToTarget('child', 1, async () => 'title', async () => {});
+        return walkToTarget('child', 1, { rowId: async () => 'title', step: async () => {} });
       }
       // mounted: a real (tiny, 1-hop) walk to the child succeeds
       const ids = ['title', 'child'];
       let i = 0;
-      return walkToTarget('child', 1, async () => ids[i], async () => {
-        i++;
+      return walkToTarget('child', 1, {
+        rowId: async () => ids[i],
+        step: async () => {
+          i++;
+        },
       });
     };
     const out = await retryUntilTrue(walk, { sleep: async () => {} });
@@ -818,7 +824,7 @@ describe('walkToTarget (exact-match caret walk, both directions)', () => {
 
   it('respects a custom per-direction hop cap', async () => {
     const step = vi.fn();
-    const out = await walkToTarget('never', 1, async () => `id-${Math.random()}`, step, 3);
+    const out = await walkToTarget('never', 1, { rowId: async () => `id-${Math.random()}`, step }, 3);
     expect(out).toBe(false);
     expect(step).toHaveBeenCalledTimes(6); // 3 per direction, both exhausted
   });
@@ -829,7 +835,7 @@ describe('walkToTarget (exact-match caret walk, both directions)', () => {
     const step = vi.fn(async () => {
       i++;
     });
-    const out = await walkToTarget('t', -1, async () => ids[i], step);
+    const out = await walkToTarget('t', -1, { rowId: async () => ids[i], step });
     expect(out).toBe(true);
     expect(step).toHaveBeenCalledTimes(2);
     expect(step).toHaveBeenCalledWith(-1);
@@ -841,7 +847,7 @@ describe('walkToTarget (exact-match caret walk, both directions)', () => {
     const step = vi.fn(async () => {
       i++;
     });
-    const out = await walkToTarget('t', 1, async () => ids[i], step);
+    const out = await walkToTarget('t', 1, { rowId: async () => ids[i], step });
     expect(out).toBe(true);
     expect(step).toHaveBeenCalledTimes(2);
   });
@@ -852,16 +858,16 @@ describe('walkToTarget (exact-match caret walk, both directions)', () => {
     const step = vi.fn(async () => {
       i++;
     });
-    const out = await walkToTarget('t', 1, async () => ids[i], step, 3);
+    const out = await walkToTarget('t', 1, { rowId: async () => ids[i], step }, 3);
     expect(out).toBe(true);
     expect(step).toHaveBeenCalledTimes(3);
   });
 
-  it('a hop cap of exactly 1 tries one step per direction, no more', async () => {
+  it('a hop cap of exactly 1 tries one bullet per direction, no more', async () => {
     const step = vi.fn();
-    const out = await walkToTarget('missing', 1, async () => 'stuck', step, 1);
+    const out = await walkToTarget('missing', 1, { rowId: async () => 'stuck', step }, 1);
     expect(out).toBe(false);
-    expect(step).toHaveBeenCalledTimes(2);
+    expect(step).toHaveBeenCalledTimes(8); // 4 fruitless steps = no further bullet
   });
 
   it('losing focus mid-walk in one direction still tries the other', async () => {
@@ -878,10 +884,84 @@ describe('walkToTarget (exact-match caret walk, both directions)', () => {
       if (phase === 'first') return undefined;
       return calls >= 3 ? 't' : 'x';
     };
-    const out = await walkToTarget('t', 1, currentId, step);
+    const out = await walkToTarget('t', 1, { rowId: currentId, step });
     expect(out).toBe(true);
     expect(step.mock.calls[0]).toEqual([1]); // tried firstDir first
     expect(step).toHaveBeenCalledTimes(3); // 1 (dir=1, lost focus) + 2 (dir=-1)
+  });
+});
+
+describe('stepBullet (one bullet, however many screen rows it wraps over)', () => {
+  /** A caret on row `row` of a `rows`-row bullet; `next` follows it, if any. */
+  const bullet = (rows: number, next: string | undefined, tops: boolean) => {
+    let row = 0;
+    const step = vi.fn(async () => {
+      if (row < rows - 1 || next) row++;
+    });
+    return {
+      step,
+      rowId: async () => (row < rows ? 'cur' : next),
+      caretTop: vi.fn(async () => (tops ? row * 20 : undefined)),
+    };
+  };
+
+  it('a one-row bullet costs one step and no position lookup', async () => {
+    const io = bullet(1, 'next', true);
+    expect(await stepBullet(io, 1, 'cur')).toBe('next');
+    expect(io.step).toHaveBeenCalledTimes(1);
+    expect(io.caretTop).not.toHaveBeenCalled();
+  });
+
+  it('keeps going through a long bullet as long as the caret moves', async () => {
+    expect(await stepBullet(bullet(30, 'next', true), 1, 'cur')).toBe('next');
+  });
+
+  it('without caret positions, falls back to counting steps', async () => {
+    expect(await stepBullet(bullet(4, 'next', false), 1, 'cur')).toBe('next');
+    expect(await stepBullet(bullet(30, 'next', false), 1, 'cur')).toBe('cur');
+  });
+
+  it('reports the document boundary as no progress', async () => {
+    const io = bullet(1, undefined, true);
+    expect(await stepBullet(io, 1, 'cur')).toBe('cur');
+    expect(io.step).toHaveBeenCalledTimes(4);
+  });
+
+  it('returns undefined when focus is lost', async () => {
+    const io = { step: async () => {}, rowId: async () => undefined };
+    expect(await stepBullet(io, 1, 'cur')).toBeUndefined();
+  });
+});
+
+describe('withCallTimeouts', () => {
+  const sdk = {
+    id: 'me',
+    editor: {
+      n: 2,
+      async twice(x: number) {
+        return x * this.n;
+      },
+      sync: () => 'now',
+      fail: async () => {
+        throw new Error('boom');
+      },
+      hang: () => new Promise<void>(() => {}),
+    },
+  };
+  const p = withCallTimeouts(sdk, 10);
+
+  it('passes values, arguments, `this` and errors through', async () => {
+    expect(p.id).toBe('me');
+    expect(await p.editor.twice(3)).toBe(6);
+    expect(p.editor.sync()).toBe('now');
+    const err = await p.editor.fail().catch((e: Error) => e);
+    expect((err as unknown as Error).message).toBe('boom');
+  });
+
+  it('rejects a call that never answers, naming it', async () => {
+    const err = await p.editor.hang().catch((e: Error) => e);
+    expect(err instanceof SdkTimeoutError).toBe(true);
+    expect((err as Error).message).toMatch(/editor\.hang/);
   });
 });
 

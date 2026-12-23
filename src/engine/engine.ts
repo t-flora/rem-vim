@@ -104,6 +104,9 @@ function recordDotRepeat(pre: VimState, key: string, res: EngineResult): EngineR
  */
 function recordMacro(pre: VimState, key: string, snap: Snapshot, res: EngineResult): EngineResult {
   if (snap.replaying || !pre.recording || !res.state.recording) return res;
+  // Typed text is never part of a macro; the odd key that still arrives in
+  // insert mode (see handleInsert) must not make it in as a fragment.
+  if (pre.mode === 'insert' && key !== 'Escape') return res;
   const rec = res.state.recording;
   res.state = { ...res.state, recording: { reg: rec.reg, keys: [...rec.keys, key] } };
   if (pre.mode !== 'insert' && res.state.mode === 'insert') {
@@ -217,11 +220,17 @@ function countOf(state: VimState): number {
 
 // ---------------------------------------------------------------- insert
 
-function handleInsert(state: VimState, key: string, _snap: Snapshot): EngineResult {
+function handleInsert(state: VimState, key: string, snap: Snapshot): EngineResult {
   if (key === 'Escape') {
     return toMode(state, 'normal', []);
   }
-  // Insert mode only steals Escape; anything else is unexpected — ignore.
+  // Insert mode steals only Escape, but releasing the other keys takes a round
+  // trip: a printable key arriving here was pressed right after `i`/`o`/`cw`…,
+  // while normal mode's steals were still up. RemNote never saw it, so type it
+  // ourselves or it is lost. (Replayed keys were never typed text.)
+  if (!snap.replaying && [...key].length === 1) {
+    return { state, actions: [{ t: 'insertText', at: snap.caret, text: key }] };
+  }
   return { state, actions: [] };
 }
 

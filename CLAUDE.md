@@ -274,8 +274,12 @@ suite silently tests a different algorithm than what ships.
   no-op on the doc, real text on the OS clipboard) — the debug badge's `clip:`
   field (`clip:native`/`clip:api`/`clip:exec`/`clip:FAIL`) shows which path
   actually fired, useful when a clipboard bug is reported.
-- A RemNote bullet is one line by construction: `j`/`k` move between bullets
-  (not visual/wrapped lines), and `o`/`go` always create a **sibling**, never
+- `moveCaretVertical` moves by screen row, so a wrapped bullet takes several
+  steps to leave and "same Rem after a step" is NOT the document boundary.
+  Walk bullets with `stepBullet`/`walkToTarget` (`pure.ts`), never a bare loop.
+- `EditorTextEdited` also fires for the plugin's own edits, sometimes after the
+  key finished. Compare with the model (`verifyLine`) before reacting to it.
+- A RemNote bullet is one line to the engine, and `o`/`go` always create a **sibling**, never
   a child, even when the current bullet has an expanded subtree.
 
 ## Testing philosophy
